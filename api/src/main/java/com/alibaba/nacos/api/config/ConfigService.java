@@ -91,6 +91,19 @@ public interface ConfigService {
     }
     
     /**
+     * Read the filtered content currently held in the local subscription cache.
+     *
+     * @param dataId configuration data ID
+     * @param group configuration group, or blank for the default group
+     * @return the cached content, or null if no value is cached or the filter returned null
+     * @throws NacosException if the key is invalid, the client is closed, or the implementation
+     *         does not support cache reads
+     */
+    default String getConfigFromCache(String dataId, String group) throws NacosException {
+        throw new NacosException(NacosException.CLIENT_ERROR, "Subscription cache is unavailable");
+    }
+    
+    /**
      * Get config and register Listener.
      *
      * <p>If you want to pull it yourself when the program starts to get the configuration for the first time, and the

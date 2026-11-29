@@ -35,6 +35,7 @@ import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.client.config.filter.impl.ConfigFilterChainManager;
 import com.alibaba.nacos.client.config.filter.impl.ConfigRequest;
 import com.alibaba.nacos.client.config.filter.impl.ConfigResponse;
+import com.alibaba.nacos.client.config.impl.CacheData;
 import com.alibaba.nacos.client.config.impl.ClientWorker;
 import com.alibaba.nacos.client.config.impl.ConfigFuzzyWatchContext;
 import com.alibaba.nacos.client.config.impl.ConfigServerListManager;
@@ -76,6 +77,8 @@ public class NacosConfigService implements ConfigService {
     private final ClientWorker worker;
     
     private String namespace;
+    
+    private volatile boolean closed;
     
     private final ConfigFilterChainManager configFilterChainManager;
     
@@ -136,6 +139,17 @@ public class NacosConfigService implements ConfigService {
         result.setConfigType(response.getConfigType());
         result.setEncryptedDataKey(response.getEncryptedDataKey());
         return result;
+    }
+    
+    @Override
+    public String getConfigFromCache(String dataId, String group) throws NacosException {
+        group = blank2defaultGroup(group);
+        ParamUtils.checkKeyParam(dataId, group);
+        if (closed) {
+            throw new NacosException(NacosException.CLIENT_ERROR, "Config service is closed");
+        }
+        CacheData cache = worker.getCache(dataId, group, namespace);
+        return cache == null ? null : cache.getFilteredContent();
     }
     
     /**
@@ -234,13 +248,16 @@ public class NacosConfigService implements ConfigService {
             Collections.singletonList(listener));
         
         // get a decryptContent, fix https://github.com/alibaba/nacos/issues/7039
-        ConfigResponse cr = new ConfigResponse();
-        cr.setDataId(dataId);
-        cr.setGroup(group);
-        cr.setContent(content);
-        cr.setEncryptedDataKey(encryptedDataKey);
-        configFilterChainManager.doFilter(null, cr);
-        return cr.getContent();
+        configResponse.setDataId(dataId);
+        configResponse.setGroup(group);
+        configResponse.setTenant(namespace);
+        configFilterChainManager.doFilter(null, configResponse);
+        String filteredContent = configResponse.getContent();
+        CacheData cache = worker.getCache(dataId, group, namespace);
+        if (cache != null) {
+            cache.cacheInitialValue(content, encryptedDataKey, filteredContent);
+        }
+        return filteredContent;
     }
     
     @Override
@@ -593,6 +610,7 @@ public class NacosConfigService implements ConfigService {
     
     @Override
     public void shutDown() throws NacosException {
+        closed = true;
         worker.shutdown();
     }
 }

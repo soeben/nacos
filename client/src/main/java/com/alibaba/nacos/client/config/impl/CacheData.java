@@ -150,6 +150,8 @@ public class CacheData {
     
     private volatile String encryptedDataKey;
     
+    private volatile String filteredContent;
+    
     /**
      * Whether the current content/md5/encryptedDataKey tuple has been verified as a paired
      * set from a full server response. Disk-loaded data (initialization or failover) is not
@@ -239,6 +241,71 @@ public class CacheData {
             // Full server response supplies a paired content/key tuple; mark as verified
             // so it can be used for conditional GET (304).
             this.verifiedPair = true;
+        }
+    }
+    
+    /**
+     * Return the filtered content currently held in memory.
+     *
+     * @return the cached content, or null if no result is ready or the filter returned null
+     */
+    public String getFilteredContent() {
+        return filteredContent;
+    }
+    
+    /**
+     * Seed a subscription from the same query result returned to the registering caller.
+     * Only apply the result while the original content and key are still current.
+     *
+     * @param rawContent original query content
+     * @param rawKey original encrypted data key
+     * @param filteredContent content returned to the caller
+     */
+    public synchronized void cacheInitialValue(String rawContent, String rawKey,
+        String filteredContent) {
+        if (verifiedPair && !isUseLocalConfig && !isDiscard && !listeners.isEmpty()
+            && content == rawContent && encryptedDataKey == rawKey) {
+            this.filteredContent = filteredContent;
+        }
+    }
+    
+    /**
+     * Build a response from the cached raw content and encrypted data key when a subscription
+     * starts with local data or a failover file changes. Delegate to
+     * {@link #filterSubscription(ConfigResponse)} so local and server updates use the same filters.
+     */
+    void filterCurrentContent() {
+        ConfigResponse response = new ConfigResponse();
+        response.setContent(content);
+        response.setEncryptedDataKey(encryptedDataKey);
+        if (verifiedPair) {
+            response.setMd5(md5);
+            response.setConfigType(type);
+        }
+        filterSubscription(response);
+    }
+    
+    /**
+     * Apply the response filters and cache their result, including {@code null}.
+     * If filtering fails, keep the previous value unless the response reports a deletion,
+     * in which case clear the cached value.
+     *
+     * @param response configuration response containing the raw content and encrypted data key
+     */
+    void filterSubscription(ConfigResponse response) {
+        boolean missing = response.getContent() == null;
+        try {
+            response.setDataId(dataId);
+            response.setGroup(group);
+            response.setTenant(tenant);
+            configFilterChainManager.doFilter(null, response);
+            filteredContent = response.getContent();
+        } catch (NacosException | RuntimeException | LinkageError e) {
+            if (missing) {
+                // A confirmed deletion supersedes the previous value even if a filter fails.
+                filteredContent = null;
+            }
+            LOGGER.warn("Failed to filter subscription for dataId={}, group={}", dataId, group, e);
         }
     }
     
@@ -351,6 +418,9 @@ public class CacheData {
         }
         
         if (listeners.addIfAbsent(wrap)) {
+            if (listeners.size() == 1 && content != null && (!verifiedPair || isDiscard)) {
+                filterCurrentContent();
+            }
             LOGGER.info("[{}] [add-listener] ok, tenant={}, dataId={}, group={}, cnt={}", envName,
                 tenant, dataId,
                 group, listeners.size());
@@ -667,6 +737,9 @@ public class CacheData {
     
     public void setDiscard(boolean discard) {
         isDiscard = discard;
+        if (discard) {
+            filteredContent = null;
+        }
     }
     
     public CacheData(ConfigFilterChainManager configFilterChainManager, String envName,

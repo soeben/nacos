@@ -88,6 +88,7 @@ import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
@@ -235,7 +236,9 @@ public class ClientWorker implements Closeable {
         synchronized (cache) {
             // Atomically set content/md5/encryptedDataKey as one consistent version
             // to prevent mixed-version reads by concurrent getConfig calls.
-            cache.setConfigContentAndKey(content, encryptedDataKey);
+            if (!cache.isUseLocalConfigInfo()) {
+                cache.setConfigContentAndKey(content, encryptedDataKey);
+            }
             for (Listener listener : listeners) {
                 cache.addListener(listener);
             }
@@ -513,6 +516,7 @@ public class ClientWorker implements Closeable {
                     // Atomically set content/md5/encryptedDataKey as one consistent version
                     cache.setConfigContentAndKey(response.getContent(),
                         response.getEncryptedDataKey());
+                    cache.filterSubscription(response);
                 }
             }
             
@@ -1139,42 +1143,35 @@ public class ClientWorker implements Closeable {
             // Check if a failover file exists for the specified dataId, group, and tenant.
             File file = LocalConfigInfoProcessor.getFailoverFile(envName, dataId, group, tenant);
             
-            // If not using local config info and a failover file exists, load and use it.
-            if (!cacheData.isUseLocalConfigInfo() && file.exists()) {
-                String content =
-                    LocalConfigInfoProcessor.getFailover(envName, dataId, group, tenant);
-                final String md5 = MD5Utils.md5Hex(content, Constants.ENCODE);
-                cacheData.setUseLocalConfigInfo(true);
-                cacheData.setLocalConfigInfoVersion(file.lastModified());
-                cacheData.setContent(content);
-                LOGGER.warn(
-                    "[{}] [failover-change] failover file created. dataId={}, group={}, tenant={}, md5={}",
-                    envName, dataId, group, tenant, md5);
+            if (!file.exists()) {
+                if (cacheData.isUseLocalConfigInfo()) {
+                    cacheData.setUseLocalConfigInfo(false);
+                    cacheData.setConsistentWithServer(false);
+                    LOGGER.warn(
+                        "[{}] [failover-change] failover file deleted. dataId={}, group={}, tenant={}",
+                        envName, dataId, group, tenant);
+                }
                 return;
             }
             
-            // If use local config info, but the failover file is deleted, switch back to server config.
-            if (cacheData.isUseLocalConfigInfo() && !file.exists()) {
-                cacheData.setUseLocalConfigInfo(false);
-                LOGGER.warn(
-                    "[{}] [failover-change] failover file deleted. dataId={}, group={}, tenant={}",
-                    envName,
-                    dataId, group, tenant);
+            long lastModified = file.lastModified();
+            String key = LocalEncryptedDataKeyProcessor.getEncryptDataKeyFailover(envName, dataId,
+                group, tenant);
+            if (cacheData.isUseLocalConfigInfo()
+                && cacheData.getLocalConfigInfoVersion() == lastModified
+                && Objects.equals(key, cacheData.getEncryptedDataKey())) {
                 return;
             }
-            
-            // When the failover file content changes, indicating a change in local configuration.
-            if (cacheData.isUseLocalConfigInfo() && file.exists()
-                && cacheData.getLocalConfigInfoVersion() != file.lastModified()) {
-                String content =
-                    LocalConfigInfoProcessor.getFailover(envName, dataId, group, tenant);
-                final String md5 = MD5Utils.md5Hex(content, Constants.ENCODE);
+            String content = LocalConfigInfoProcessor.getFailover(envName, dataId, group, tenant);
+            if (content != null) {
                 cacheData.setUseLocalConfigInfo(true);
-                cacheData.setLocalConfigInfoVersion(file.lastModified());
+                cacheData.setLocalConfigInfoVersion(lastModified);
                 cacheData.setContent(content);
+                cacheData.setEncryptedDataKey(key);
+                cacheData.filterCurrentContent();
                 LOGGER.warn(
-                    "[{}] [failover-change] failover file changed. dataId={}, group={}, tenant={}, md5={}",
-                    envName, dataId, group, tenant, md5);
+                    "[{}] [failover-change] failover file updated. dataId={}, group={}, tenant={}, md5={}",
+                    envName, dataId, group, tenant, cacheData.getMd5());
             }
         }
         
@@ -1211,10 +1208,16 @@ public class ClientWorker implements Closeable {
                         cacheData.tenant, requestTimeout, notify);
                 // Atomically set content/md5/encryptedDataKey as one consistent version
                 // to prevent mixed-version reads by concurrent getConfig calls.
-                cacheData.setConfigContentAndKey(response.getContent(),
-                    response.getEncryptedDataKey());
-                if (null != response.getConfigType()) {
-                    cacheData.setType(response.getConfigType());
+                synchronized (cacheData) {
+                    if (cacheData.isDiscard() || cacheData.isUseLocalConfigInfo()) {
+                        return;
+                    }
+                    cacheData.setConfigContentAndKey(response.getContent(),
+                        response.getEncryptedDataKey());
+                    if (null != response.getConfigType()) {
+                        cacheData.setType(response.getConfigType());
+                    }
+                    cacheData.filterSubscription(response);
                 }
                 if (notify) {
                     LOGGER.info(
