@@ -31,10 +31,14 @@ import com.alibaba.nacos.common.notify.NotifyCenter;
 import com.alibaba.nacos.common.utils.ConvertUtils;
 import com.alibaba.nacos.api.utils.json.JsonUtils;
 import com.alibaba.nacos.common.utils.StringUtils;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static com.alibaba.nacos.client.utils.LogUtils.NAMING_LOGGER;
 
@@ -46,6 +50,10 @@ import static com.alibaba.nacos.client.utils.LogUtils.NAMING_LOGGER;
 public class ServiceInfoHolder implements Closeable {
     
     private final ConcurrentMap<String, ServiceInfo> serviceInfoMap;
+    
+    private final LoadingCache<String, ReentrantLock> serviceInfoUpdateLocks =
+        CacheBuilder.newBuilder().weakValues()
+            .build(CacheLoader.from((String serviceKey) -> new ReentrantLock()));
     
     private final FailoverReactor failoverReactor;
     
@@ -152,34 +160,40 @@ public class ServiceInfoHolder implements Closeable {
                 serviceKey, pushEmptyProtection, serviceInfo.getHosts());
             return serviceInfoMap.get(serviceKey);
         }
-        ServiceInfo oldService = serviceInfoMap.put(serviceKey, serviceInfo);
-        InstancesDiff diff = getServiceInfoDiff(oldService, serviceInfo);
-        if (StringUtils.isBlank(serviceInfo.getJsonFromServer())) {
-            serviceInfo.setJsonFromServer(JsonUtils.toJson(serviceInfo));
-        }
-        
-        if (enableClientMetrics) {
-            try {
-                MetricsMonitor.recordServiceInfoMapSize(serviceInfoMap.size());
-            } catch (Throwable t) {
-                NAMING_LOGGER.error("Failed to update metrics for service info map size", t);
+        ReentrantLock updateLock = serviceInfoUpdateLocks.getUnchecked(serviceKey);
+        updateLock.lock();
+        try {
+            ServiceInfo oldService = serviceInfoMap.put(serviceKey, serviceInfo);
+            InstancesDiff diff = getServiceInfoDiff(oldService, serviceInfo);
+            if (StringUtils.isBlank(serviceInfo.getJsonFromServer())) {
+                serviceInfo.setJsonFromServer(JsonUtils.toJson(serviceInfo));
             }
-        }
-        
-        if (diff.hasDifferent()) {
-            NAMING_LOGGER.info("current ips:({}) service: {} -> {}", serviceInfo.ipCount(),
-                serviceKey,
-                JsonUtils.toJson(serviceInfo.getHosts()));
             
-            if (!failoverReactor.isFailoverSwitch(serviceKey)) {
-                NotifyCenter.publishEvent(
-                    new InstancesChangeEvent(notifierEventScope, serviceInfo.getName(),
-                        serviceInfo.getGroupName(),
-                        serviceInfo.getClusters(), serviceInfo.getHosts(), diff, fromPush));
+            if (enableClientMetrics) {
+                try {
+                    MetricsMonitor.recordServiceInfoMapSize(serviceInfoMap.size());
+                } catch (Throwable t) {
+                    NAMING_LOGGER.error("Failed to update metrics for service info map size", t);
+                }
             }
-            publishDiskCacheRefreshEvent(serviceKey, serviceInfo);
+            
+            if (diff.hasDifferent()) {
+                NAMING_LOGGER.info("current ips:({}) service: {} -> {}", serviceInfo.ipCount(),
+                    serviceKey,
+                    JsonUtils.toJson(serviceInfo.getHosts()));
+                
+                if (!failoverReactor.isFailoverSwitch(serviceKey)) {
+                    NotifyCenter.publishEvent(
+                        new InstancesChangeEvent(notifierEventScope, serviceInfo.getName(),
+                            serviceInfo.getGroupName(),
+                            serviceInfo.getClusters(), serviceInfo.getHosts(), diff, fromPush));
+                }
+                publishDiskCacheRefreshEvent(serviceKey, serviceInfo);
+            }
+            return serviceInfo;
+        } finally {
+            updateLock.unlock();
         }
-        return serviceInfo;
     }
     
     /**

@@ -32,7 +32,10 @@ import com.alibaba.nacos.client.naming.listener.NamingChangeEvent;
 import com.alibaba.nacos.client.naming.remote.gprc.NamingPushRequestHandler;
 import com.alibaba.nacos.client.naming.selector.DefaultNamingSelector;
 import com.alibaba.nacos.client.naming.selector.NamingSelectorWrapper;
+import com.alibaba.nacos.common.notify.DefaultPublisher;
 import com.alibaba.nacos.common.notify.NotifyCenter;
+import com.alibaba.nacos.common.utils.ReflectUtils;
+import com.google.common.cache.LoadingCache;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,12 +51,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -169,6 +175,72 @@ class ServiceInfoHolderTest {
             resume.countDown();
             executor.shutdownNow();
             assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+    
+    @Test
+    void testConcurrentUpdatesNotifyInCacheWriteOrder() throws Exception {
+        BlockingQueue<List<Instance>> notifications = new LinkedBlockingQueue<>();
+        InstancesChangeNotifier notifier = new InstancesChangeNotifier("scope-001");
+        notifier.registerListener("a", "b", new NamingSelectorWrapper("b", "a", "",
+            new DefaultNamingSelector(instance -> true),
+            event -> notifications.add(((NamingChangeEvent) event).getInstances())));
+        DefaultPublisher publisher = new DefaultPublisher();
+        publisher.addSubscriber(notifier);
+        publisher.init(InstancesChangeEvent.class, 2);
+        
+        ServiceInfo first = Mockito.spy(new ServiceInfo("a@@b"));
+        first.setHosts(Collections.singletonList(createInstance("1.1.1.1", 1)));
+        ServiceInfo second = new ServiceInfo("a@@b");
+        second.setHosts(Collections.singletonList(createInstance("1.1.1.2", 2)));
+        CountDownLatch firstWritten = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+            firstWritten.countDown();
+            assertTrue(releaseFirst.await(10, TimeUnit.SECONDS));
+            return "{}";
+        }).when(first).getJsonFromServer();
+        
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> firstUpdate =
+                executor.submit(() -> processAndPublish(first, false, publisher));
+            assertTrue(firstWritten.await(5, TimeUnit.SECONDS));
+            assertSame(first, holder.getServiceInfoMap().get("a@@b"));
+            
+            Future<?> secondUpdate =
+                executor.submit(() -> processAndPublish(second, true, publisher));
+            LoadingCache<?, ?> locks =
+                (LoadingCache<?, ?>) ReflectUtils.getFieldValue(holder, "serviceInfoUpdateLocks");
+            ReentrantLock lock = (ReentrantLock) locks.asMap().get("a@@b");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!lock.hasQueuedThreads() && !secondUpdate.isDone()
+                && System.nanoTime() < deadline) {
+                TimeUnit.MILLISECONDS.sleep(1);
+            }
+            assertTrue(lock.hasQueuedThreads(),
+                "second update must wait for the first publication");
+            releaseFirst.countDown();
+            
+            firstUpdate.get(5, TimeUnit.SECONDS);
+            secondUpdate.get(5, TimeUnit.SECONDS);
+            assertEquals(first.getHosts(), notifications.poll(5, TimeUnit.SECONDS));
+            assertEquals(second.getHosts(), notifications.poll(5, TimeUnit.SECONDS));
+            assertSame(second, holder.getServiceInfoMap().get("a@@b"));
+        } finally {
+            releaseFirst.countDown();
+            executor.shutdownNow();
+            publisher.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+    
+    private void processAndPublish(ServiceInfo serviceInfo, boolean fromPush,
+        DefaultPublisher publisher) {
+        try (MockedStatic<NotifyCenter> center = Mockito.mockStatic(NotifyCenter.class)) {
+            center.when(() -> NotifyCenter.publishEvent(any(InstancesChangeEvent.class)))
+                .thenAnswer(invocation -> publisher.publish(invocation.getArgument(0)));
+            holder.processServiceInfo(serviceInfo, fromPush);
         }
     }
     
